@@ -33,10 +33,13 @@ from utils import (
     softmax_with_temperature,
     compute_smoothgnn_local_prior,
     compute_neighbor_knowledge_prior,
+    compute_node_lcc_tensor,
+    compute_node_degree_tensor,
     robust_zscore,
     robust_unit_interval,
     calibrate_polarity_robust,
     calibrate_polarity_with_neighbor_knowledge,
+    calibrate_polarity_auto_vote,
 )
 from load_custom_data import load_dgraphfin_data, load_dgraph_data
 from flow_matching_model import MLPFlowMatching, FlowMatchingModel, sample_flow_matching_free
@@ -175,6 +178,15 @@ class ResFlowGAD(BaseTransform):
         score_mode_beta: float = 0.05,
         polarity_reg_weight: float = 0.0,
         polarity_reg_target_corr: float = 0.1,
+        polarity_adapter: str = "nk",
+        polarity_vote_q: float = 0.1,
+        polarity_vote_margin: int = 1,
+        polarity_min_confidence: float = 0.2,
+        polarity_lcc_rho_strong: float = 0.04,
+        polarity_deg_rho_strong: float = 0.04,
+        polarity_connectivity_rel_gap: float = 0.02,
+        lcc_spearman_threshold: float = -0.05,
+        polarity_verbose: bool = False,
     ):
         self.name = name
         self.num_trial = num_trial
@@ -210,9 +222,21 @@ class ResFlowGAD(BaseTransform):
         self.score_mode_beta = float(score_mode_beta)
         self.polarity_reg_weight = float(polarity_reg_weight)
         self.polarity_reg_target_corr = float(polarity_reg_target_corr)
+        self.polarity_adapter = str(polarity_adapter)
+        self.polarity_vote_q = float(polarity_vote_q)
+        self.polarity_vote_margin = int(polarity_vote_margin)
+        self.polarity_min_confidence = float(polarity_min_confidence)
+        self.polarity_lcc_rho_strong = float(polarity_lcc_rho_strong)
+        self.polarity_deg_rho_strong = float(polarity_deg_rho_strong)
+        self.polarity_connectivity_rel_gap = float(polarity_connectivity_rel_gap)
+        self.lcc_spearman_threshold = float(lcc_spearman_threshold)
+        self.polarity_verbose = bool(polarity_verbose)
         self._smoothgnn_prior = None  # type: Optional[torch.Tensor]
         self._nk_prior = None  # type: Optional[torch.Tensor]
         self._polarity_anchor = None  # type: Optional[torch.Tensor]
+        self._node_lcc = None
+        self._node_degree = None
+        self._last_auto_vote_diag = None
 
         self.ae_dropout = ae_dropout
         self.ae_lr = ae_lr
@@ -225,6 +249,32 @@ class ResFlowGAD(BaseTransform):
 
         self.cos = nn.CosineSimilarity(dim=1, eps=1e-6)
         self.timesteps = 100
+
+    def _apply_rule2_auto_vote_polarity(self, score: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "polarity_adapter", "nk") != "auto_vote":
+            return score
+
+        if self._node_lcc is None or self._node_degree is None:
+            if self.polarity_verbose:
+                print("[auto_vote] missing LCC/degree cache, keep score.", flush=True)
+            return score
+
+        score2, flipped, diag = calibrate_polarity_auto_vote(
+            score,
+            edge_index,
+            self._node_lcc.to(score.device),
+            self._node_degree.to(score.device),
+            q=self.polarity_vote_q,
+            margin=self.polarity_vote_margin,
+            min_confidence=self.polarity_min_confidence,
+            lcc_rho_strong=self.polarity_lcc_rho_strong,
+            deg_rho_strong=self.polarity_deg_rho_strong,
+            connectivity_rel_gap=self.polarity_connectivity_rel_gap,
+            legacy_lcc_threshold=self.lcc_spearman_threshold,
+            verbose=self.polarity_verbose,
+        )
+        self._last_auto_vote_diag = diag
+        return score2
 
     def _load_dataset(self, dset: str):
         if dset == "dgraphfin":
@@ -681,8 +731,15 @@ class ResFlowGAD(BaseTransform):
     def forward(self, dset: str):
         self.dataset = dset
         data = self._load_dataset(dset)
+        self._last_auto_vote_diag = None
         self._smoothgnn_prior = None
         self._nk_prior = None
+        if getattr(self, "polarity_adapter", "nk") == "auto_vote":
+            self._node_lcc = compute_node_lcc_tensor(data.edge_index.detach().cpu(), data.x.size(0))
+            self._node_degree = compute_node_degree_tensor(data.edge_index.detach().cpu(), data.x.size(0))
+        else:
+            self._node_lcc = None
+            self._node_degree = None
         if getattr(self, "smoothgnn_polarity", False):
             if self.verbose:
                 print("Precomputing local smoothness prior (||x - mean(neighbors)||)...", flush=True)
@@ -768,6 +825,7 @@ class ResFlowGAD(BaseTransform):
             mean_scores = stacked.mean(dim=0)  # [N]
             if torch.isnan(mean_scores).any() or torch.isinf(mean_scores).any():
                 mean_scores = torch.nan_to_num(mean_scores, nan=0.0, posinf=0.0, neginf=0.0)
+            mean_scores = self._apply_rule2_auto_vote_polarity(mean_scores, data.edge_index)
 
             y_true = data.y
 
@@ -828,6 +886,8 @@ class ResFlowGAD(BaseTransform):
             "auprc_std": float(torch.std(dm_auprc)),
             "f1_mean": float(torch.mean(dm_f1)),
             "f1_std": float(torch.std(dm_f1)),
+            "polarity_adapter": self.polarity_adapter,
+            "auto_vote_diagnostics": self._last_auto_vote_diag,
         }
 
     def _train_ae_once(self, data, ae_path: str) -> int:
@@ -1102,7 +1162,11 @@ class ResFlowGAD(BaseTransform):
             if getattr(self, "use_score_smoothing", False) and edge_index.numel() > 0:
                 score = _smooth_scores_by_graph(score, edge_index, self.score_smoothing_alpha, score.device)
 
-            if getattr(self, "smoothgnn_polarity", False) and getattr(self, "_smoothgnn_prior", None) is not None:
+            if (
+                getattr(self, "polarity_adapter", "nk") != "auto_vote"
+                and getattr(self, "smoothgnn_polarity", False)
+                and getattr(self, "_smoothgnn_prior", None) is not None
+            ):
                 score, smooth_flipped = calibrate_polarity_robust(
                     score,
                     self._smoothgnn_prior.to(score.device),
@@ -1112,7 +1176,11 @@ class ResFlowGAD(BaseTransform):
                     verbose=bool(getattr(self, "verbose", False)),
                 )
 
-            if getattr(self, "nk_polarity", False) and getattr(self, "_nk_prior", None) is not None:
+            if (
+                getattr(self, "polarity_adapter", "nk") != "auto_vote"
+                and getattr(self, "nk_polarity", False)
+                and getattr(self, "_nk_prior", None) is not None
+            ):
                 score, nk_flipped = calibrate_polarity_with_neighbor_knowledge(
                     score,
                     self._nk_prior.to(score.device),
@@ -1147,6 +1215,9 @@ class ResFlowGAD(BaseTransform):
                 score = anchor - beta * raw_term
             elif score_mode == "polarity_safe":
                 score = anchor + beta * raw_term.abs()
+
+            if not bool(getattr(self, "ensemble_score", False)):
+                score = self._apply_rule2_auto_vote_polarity(score, edge_index)
 
             if os.environ.get("FMGAD_POLARITY_DEBUG", "0") == "1":
                 raw_cpu = raw_score.detach().cpu()

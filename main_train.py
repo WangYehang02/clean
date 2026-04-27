@@ -37,22 +37,39 @@ def get_arguments():
     p.add_argument("--result-file", type=str, default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num_trial", type=int, default=None)
+    p.add_argument("--deterministic", action="store_true", help="Enable deterministic PyTorch settings")
     return p.parse_args()
 
 
-def _set_seed(seed: int) -> None:
+def _set_seed(seed: int, deterministic: bool = False) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        os.environ.setdefault("PYTHONHASHSEED", str(seed))
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
+
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = False
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = False
+
+        torch.use_deterministic_algorithms(True, warn_only=True)
+
+    print("Deterministic mode:", deterministic, flush=True)
+    print("CUBLAS_WORKSPACE_CONFIG:", os.environ.get("CUBLAS_WORKSPACE_CONFIG"), flush=True)
+    print("torch deterministic algorithms:", torch.are_deterministic_algorithms_enabled(), flush=True)
 
 
 def main():
     args = get_arguments()
-    _set_seed(args.seed)
     print("Random seed:", args.seed, flush=True)
 
     with open(args.config, "r", encoding="utf-8") as f:
@@ -66,6 +83,7 @@ def main():
     if ae_alpha == 0.0:
         ae_alpha = 0.9
 
+    _set_seed(args.seed, deterministic=args.deterministic)
     model = ResFlowGAD(
         hid_dim=cfg.get("hid_dim") if cfg.get("hid_dim") else None,
         ae_dropout=cfg["ae_dropout"],
@@ -97,10 +115,20 @@ def main():
         score_mode_beta=float(cfg.get("score_mode_beta", 0.05)),
         polarity_reg_weight=float(cfg.get("polarity_reg_weight", 0.0)),
         polarity_reg_target_corr=float(cfg.get("polarity_reg_target_corr", 0.1)),
+        polarity_adapter=cfg.get("polarity_adapter", "nk"),
+        polarity_vote_q=float(cfg.get("polarity_vote_q", 0.1)),
+        polarity_vote_margin=int(cfg.get("polarity_vote_margin", 1)),
+        polarity_min_confidence=float(cfg.get("polarity_min_confidence", 0.2)),
+        polarity_lcc_rho_strong=float(cfg.get("polarity_lcc_rho_strong", 0.04)),
+        polarity_deg_rho_strong=float(cfg.get("polarity_deg_rho_strong", 0.04)),
+        polarity_connectivity_rel_gap=float(cfg.get("polarity_connectivity_rel_gap", 0.02)),
+        lcc_spearman_threshold=float(cfg.get("lcc_spearman_threshold", -0.05)),
+        polarity_verbose=bool(cfg.get("polarity_verbose", False)),
     )
 
     print("Running on dataset:", dset, "num_trial:", model.num_trial, flush=True)
     t0 = time.perf_counter()
+    _set_seed(args.seed, deterministic=args.deterministic)
     out = model(dset)
     elapsed = time.perf_counter() - t0
     print("FMGAD_TIME_SEC\t{:.1f}".format(elapsed), flush=True)
