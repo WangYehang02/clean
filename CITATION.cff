@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+title: "RuleGAD"
+message: "If you use this repository, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: "RuleGAD Team"
+    given-names: "Research"
+version: "0.1.0"
+date-released: "2026-04-30"
+license: MIT
