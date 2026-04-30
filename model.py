@@ -42,7 +42,7 @@ from utils import (
     calibrate_polarity_auto_vote,
 )
 from load_custom_data import load_dgraphfin_data, load_dgraph_data
-from flow_matching_model import MLPFlowMatching, FlowMatchingModel, sample_flow_matching_free
+from flow_matching_model import MLPFlowMatching, FlowMatchingModel, sample_flow_matching, sample_flow_matching_free
 from FMloss import flow_matching_loss, conditional_flow_matching_loss
 
 from encoder import compute_dual_residuals_with_degree
@@ -152,6 +152,8 @@ class ResFlowGAD(BaseTransform):
         ae_dropout: float = 0.3,
         ae_lr: float = 0.01,
         ae_alpha: float = 0.8,
+        use_proto: bool = True,
+        profile_efficiency: bool = False,
         proto_alpha: float = 0.01,
         residual_scale: float = 10.0,
         gate_bias: float = 2.0,
@@ -199,6 +201,8 @@ class ResFlowGAD(BaseTransform):
         self.weight = weight
         self.sample_steps = sample_steps
         self.verbose = verbose
+        self.use_proto = bool(use_proto)
+        self.profile_efficiency = bool(profile_efficiency)
         self.proto_alpha = proto_alpha
         self.residual_scale = residual_scale
         self.gate_module = _GateParams(bias=gate_bias, sharpness=gate_sharpness)
@@ -729,8 +733,26 @@ class ResFlowGAD(BaseTransform):
         return z, h, r_final
 
     def forward(self, dset: str):
+        def _sync_cuda() -> None:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+
         self.dataset = dset
         data = self._load_dataset(dset)
+        num_nodes = int(getattr(data, "num_nodes", data.x.size(0)))
+        num_edges = int(data.edge_index.size(1)) if hasattr(data, "edge_index") else 0
+        num_features = int(data.x.size(1)) if hasattr(data, "x") and data.x.dim() == 2 else 0
+        train_time_sec = None
+        inference_time_sec = None
+        peak_gpu_mem_mb = None
+        peak_gpu_reserved_mb = None
+        num_parameters = None
+        if bool(getattr(self, "profile_efficiency", False)):
+            if torch.cuda.is_available():
+                _sync_cuda()
+                torch.cuda.reset_peak_memory_stats()
+            train_time_sec = 0.0
+            inference_time_sec = 0.0
         self._last_auto_vote_diag = None
         self._smoothgnn_prior = None
         self._nk_prior = None
@@ -772,7 +794,13 @@ class ResFlowGAD(BaseTransform):
         ae_path = os.path.join(ae_path, run_tag)
         os.makedirs(ae_path, exist_ok=True)
 
+        if bool(getattr(self, "profile_efficiency", False)):
+            _sync_cuda()
+            _t_train = time.perf_counter()
         ae_ckpt = self._train_ae_once(data, ae_path)
+        if bool(getattr(self, "profile_efficiency", False)):
+            _sync_cuda()
+            train_time_sec += time.perf_counter() - _t_train
         if self.verbose:
             print(f"loading AE checkpoint: {ae_ckpt:04d}")
         ae_dict = torch.load(os.path.join(ae_path, f"{ae_ckpt}.pt"))
@@ -790,7 +818,13 @@ class ResFlowGAD(BaseTransform):
             # free model: cond_dim=None => 用全0 context
             velocity_free = MLPFlowMatching(d_in=z_dim, dim_t=512, cond_dim=None).cuda()
             self.dm = FlowMatchingModel(velocity_fn=velocity_free, hid_dim=z_dim).cuda()
+            if bool(getattr(self, "profile_efficiency", False)):
+                _sync_cuda()
+                _t_train = time.perf_counter()
             proto_h = self._train_dm_free(data, ae_path)
+            if bool(getattr(self, "profile_efficiency", False)):
+                _sync_cuda()
+                train_time_sec += time.perf_counter() - _t_train
 
             dm_dict = torch.load(os.path.join(ae_path, "dm_self.pt"))
             self.dm.load_state_dict(dm_dict["state_dict"])
@@ -798,14 +832,37 @@ class ResFlowGAD(BaseTransform):
                 self.gate_module.load_state_dict(dm_dict["gate_state"])
             self.proto = dm_dict["prototype"]  # [hid_dim]
 
-            # proto model: cond_dim = hid_dim（只条件在 h 的原型上）
-            velocity_proto = MLPFlowMatching(d_in=z_dim, dim_t=512, cond_dim=self.hid_dim).cuda()
-            self.dm_proto = FlowMatchingModel(velocity_fn=velocity_proto, hid_dim=z_dim).cuda()
-            self._train_dm_proto(data, ae_path)
-            dm_proto_dict = torch.load(os.path.join(ae_path, "proto_dm_self.pt"))
-            self.dm_proto.load_state_dict(dm_proto_dict["state_dict"])
-
-            ret = self.sample(self.dm_proto, self.dm, data)
+            if bool(getattr(self, "use_proto", True)):
+                # proto model: cond_dim = hid_dim（只条件在 h 的原型上）
+                velocity_proto = MLPFlowMatching(d_in=z_dim, dim_t=512, cond_dim=self.hid_dim).cuda()
+                self.dm_proto = FlowMatchingModel(velocity_fn=velocity_proto, hid_dim=z_dim).cuda()
+                if bool(getattr(self, "profile_efficiency", False)):
+                    _sync_cuda()
+                    _t_train = time.perf_counter()
+                self._train_dm_proto(data, ae_path)
+                if bool(getattr(self, "profile_efficiency", False)):
+                    _sync_cuda()
+                    train_time_sec += time.perf_counter() - _t_train
+                dm_proto_dict = torch.load(os.path.join(ae_path, "proto_dm_self.pt"))
+                self.dm_proto.load_state_dict(dm_proto_dict["state_dict"])
+                if bool(getattr(self, "profile_efficiency", False)):
+                    _sync_cuda()
+                    _t_infer = time.perf_counter()
+                ret = self.sample(self.dm_proto, self.dm, data)
+                if bool(getattr(self, "profile_efficiency", False)):
+                    _sync_cuda()
+                    inference_time_sec += time.perf_counter() - _t_infer
+            else:
+                # Hard no-proto: no prototype-conditioned branch in training/inference.
+                self.dm_proto = None
+                self.proto = None
+                if bool(getattr(self, "profile_efficiency", False)):
+                    _sync_cuda()
+                    _t_infer = time.perf_counter()
+                ret = self.sample(None, self.dm, data)
+                if bool(getattr(self, "profile_efficiency", False)):
+                    _sync_cuda()
+                    inference_time_sec += time.perf_counter() - _t_infer
             if len(ret) == 6:
                 auc_this, ap_this, rec_this, auprc_this, f1_this, scores = ret
                 if not hasattr(self, "_ensemble_scores"):
@@ -875,7 +932,21 @@ class ResFlowGAD(BaseTransform):
             )
         )
 
-        return {
+        if bool(getattr(self, "profile_efficiency", False)):
+            _sync_cuda()
+            if torch.cuda.is_available():
+                peak_gpu_mem_mb = float(torch.cuda.max_memory_allocated() / 1024.0 / 1024.0)
+                peak_gpu_reserved_mb = float(torch.cuda.max_memory_reserved() / 1024.0 / 1024.0)
+            param_count = 0
+            modules_for_count = [self.ae, self.dm, self.gate_module]
+            if getattr(self, "dm_proto", None) is not None:
+                modules_for_count.append(self.dm_proto)
+            for mod in modules_for_count:
+                if mod is not None:
+                    param_count += int(sum(p.numel() for p in mod.parameters()))
+            num_parameters = int(param_count)
+
+        out = {
             "auc_mean": float(torch.mean(dm_auc)),
             "auc_std": float(torch.std(dm_auc)),
             "ap_mean": float(torch.mean(dm_ap)),
@@ -889,6 +960,22 @@ class ResFlowGAD(BaseTransform):
             "polarity_adapter": self.polarity_adapter,
             "auto_vote_diagnostics": self._last_auto_vote_diag,
         }
+        if bool(getattr(self, "profile_efficiency", False)):
+            out.update(
+                {
+                    "profile_efficiency": True,
+                    "train_time_sec": float(train_time_sec) if train_time_sec is not None else None,
+                    "inference_time_sec": float(inference_time_sec) if inference_time_sec is not None else None,
+                    "peak_gpu_mem_mb": peak_gpu_mem_mb,
+                    "peak_gpu_reserved_mb": peak_gpu_reserved_mb,
+                    "num_parameters": num_parameters,
+                    "num_nodes": num_nodes,
+                    "num_edges": num_edges,
+                    "num_features": num_features,
+                    "sample_steps": int(self.sample_steps),
+                }
+            )
+        return out
 
     def _train_ae_once(self, data, ae_path: str) -> int:
         if self.verbose:
@@ -1109,10 +1196,11 @@ class ResFlowGAD(BaseTransform):
 
     def sample(self, proto_model, free_model, data):
         self.ae.eval()
-        proto_model.eval()
+        if proto_model is not None:
+            proto_model.eval()
         free_model.eval()
 
-        proto_net = proto_model.velocity_fn
+        proto_net = proto_model.velocity_fn if proto_model is not None else None
         free_net = free_model.velocity_fn
 
         x = data.x.cuda().to(torch.float32)
@@ -1123,9 +1211,11 @@ class ResFlowGAD(BaseTransform):
         z0 = self._normalize_clip(z0)
         noise = torch.randn_like(z0)
 
-        proto_context = self.proto.unsqueeze(0) if self.proto.dim() == 1 else self.proto.mean(dim=0, keepdim=True)
-        if proto_context.dim() == 1:
-            proto_context = proto_context.unsqueeze(0)
+        proto_context = None
+        if bool(getattr(self, "use_proto", True)) and self.proto is not None:
+            proto_context = self.proto.unsqueeze(0) if self.proto.dim() == 1 else self.proto.mean(dim=0, keepdim=True)
+            if proto_context.dim() == 1:
+                proto_context = proto_context.unsqueeze(0)
 
         auc_list, ap_list, rec_list, auprc_list, f1_list = [], [], [], [], []
         score_list = []
@@ -1136,15 +1226,25 @@ class ResFlowGAD(BaseTransform):
         num_time_points = self.timesteps
         for i in range(num_time_points):
             num_steps = max(1, int(self.sample_steps * (i + 1) / num_time_points))
-            reconstructed = sample_flow_matching_free(
-                proto_net,
-                free_net,
-                noise,
-                num_steps,
-                proto=proto_context,
-                proto_alpha=self.proto_alpha,
-                weight=self.weight,
-            )
+            if bool(getattr(self, "use_proto", True)) and proto_net is not None and proto_context is not None:
+                reconstructed = sample_flow_matching_free(
+                    proto_net,
+                    free_net,
+                    noise,
+                    num_steps,
+                    proto=proto_context,
+                    proto_alpha=self.proto_alpha,
+                    weight=self.weight,
+                )
+            else:
+                # Hard no-proto: free-only velocity branch for inference.
+                reconstructed = sample_flow_matching(
+                    free_net,
+                    noise,
+                    num_steps=num_steps,
+                    proto=None,
+                    proto_alpha=None,
+                )
 
             h_hat = reconstructed[:, : self.hid_dim]
             if large_graph:

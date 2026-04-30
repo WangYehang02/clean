@@ -38,6 +38,7 @@ def get_arguments():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num_trial", type=int, default=None)
     p.add_argument("--deterministic", action="store_true", help="Enable deterministic PyTorch settings")
+    p.add_argument("--profile-efficiency", action="store_true", help="Enable efficiency profiling fields in result json")
     return p.parse_args()
 
 
@@ -89,6 +90,8 @@ def main():
         ae_dropout=cfg["ae_dropout"],
         ae_lr=cfg["ae_lr"],
         ae_alpha=ae_alpha,
+        use_proto=bool(cfg.get("use_proto", True)),
+        profile_efficiency=bool(args.profile_efficiency),
         proto_alpha=cfg.get("proto_alpha", 0.01),
         weight=cfg.get("weight", 1.0),
         residual_scale=float(cfg.get("residual_scale", 10.0)),
@@ -127,13 +130,30 @@ def main():
     )
 
     print("Running on dataset:", dset, "num_trial:", model.num_trial, flush=True)
+    def _sync_cuda():
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    _sync_cuda()
     t0 = time.perf_counter()
     _set_seed(args.seed, deterministic=args.deterministic)
     out = model(dset)
+    _sync_cuda()
     elapsed = time.perf_counter() - t0
     print("FMGAD_TIME_SEC\t{:.1f}".format(elapsed), flush=True)
     if args.result_file:
         payload = {"dataset": dset, "seed": int(args.seed), "time_sec": elapsed, **out}
+        if args.profile_efficiency:
+            payload["profile_efficiency"] = True
+            payload["total_time_sec"] = float(elapsed)
+            payload.setdefault("train_time_sec", None)
+            payload.setdefault("inference_time_sec", None)
+            payload.setdefault("peak_gpu_mem_mb", None)
+            payload.setdefault("peak_gpu_reserved_mb", None)
+            payload.setdefault("num_parameters", None)
+            payload.setdefault("num_nodes", None)
+            payload.setdefault("num_edges", None)
+            payload.setdefault("num_features", None)
+            payload.setdefault("sample_steps", int(cfg.get("sample_steps", 100)))
         if "auc_mean" in payload:
             payload["auc"] = float(payload["auc_mean"])
         with open(args.result_file, "w", encoding="utf-8") as f:
