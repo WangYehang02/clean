@@ -1217,183 +1217,159 @@ class ResFlowGAD(BaseTransform):
             if proto_context.dim() == 1:
                 proto_context = proto_context.unsqueeze(0)
 
-        auc_list, ap_list, rec_list, auprc_list, f1_list = [], [], [], [], []
-        score_list = []
         large_graph = getattr(self, "_large_graph", False)
         if not large_graph:
             s = to_dense_adj(edge_index)[0].cuda()
 
-        num_time_points = self.timesteps
-        for i in range(num_time_points):
-            num_steps = max(1, int(self.sample_steps * (i + 1) / num_time_points))
-            if bool(getattr(self, "use_proto", True)) and proto_net is not None and proto_context is not None:
-                reconstructed = sample_flow_matching_free(
-                    proto_net,
-                    free_net,
-                    noise,
-                    num_steps,
-                    proto=proto_context,
-                    proto_alpha=self.proto_alpha,
-                    weight=self.weight,
-                )
-            else:
-                # Hard no-proto: free-only velocity branch for inference.
-                reconstructed = sample_flow_matching(
-                    free_net,
-                    noise,
-                    num_steps=num_steps,
-                    proto=None,
-                    proto_alpha=None,
-                )
-
-            h_hat = reconstructed[:, : self.hid_dim]
-            if large_graph:
-                x_ = self.ae.attr_decoder(h_hat, edge_index)
-                score_recon = torch.sqrt(torch.sum((x - x_) ** 2, dim=1))
-            else:
-                x_, s_ = self.ae.decode(h_hat, edge_index)
-                score_recon = self.ae.loss_func(x, x_, s, s_, self.ae_alpha)
-
-            raw_score = score_recon
-            score = raw_score
-            smooth_flipped = False
-            nk_flipped = False
-
-            if getattr(self, "use_score_smoothing", False) and edge_index.numel() > 0:
-                score = _smooth_scores_by_graph(score, edge_index, self.score_smoothing_alpha, score.device)
-
-            if (
-                getattr(self, "polarity_adapter", "nk") != "auto_vote"
-                and getattr(self, "smoothgnn_polarity", False)
-                and getattr(self, "_smoothgnn_prior", None) is not None
-            ):
-                score, smooth_flipped = calibrate_polarity_robust(
-                    score,
-                    self._smoothgnn_prior.to(score.device),
-                    k_percent=float(getattr(self, "smoothgnn_anchor_k_percent", 0.05)),
-                    margin=float(getattr(self, "smoothgnn_anchor_margin", 1.05)),
-                    spearman_threshold=float(getattr(self, "smoothgnn_robust_spearman_threshold", -0.1)),
-                    verbose=bool(getattr(self, "verbose", False)),
-                )
-
-            if (
-                getattr(self, "polarity_adapter", "nk") != "auto_vote"
-                and getattr(self, "nk_polarity", False)
-                and getattr(self, "_nk_prior", None) is not None
-            ):
-                score, nk_flipped = calibrate_polarity_with_neighbor_knowledge(
-                    score,
-                    self._nk_prior.to(score.device),
-                    k_percent=float(getattr(self, "smoothgnn_anchor_k_percent", 0.05)),
-                    min_gain=float(getattr(self, "nk_min_flip_gain", 0.02)),
-                    verbose=bool(getattr(self, "verbose", False)),
-                )
-
-            score_mode = os.environ.get("FMGAD_SCORE_MODE", getattr(self, "score_mode", "calibrated"))
-            beta = float(os.environ.get("FMGAD_SCORE_MODE_BETA", str(getattr(self, "score_mode_beta", 0.05))))
-            anchor = torch.zeros_like(score)
-            has_anchor = False
-            if getattr(self, "_smoothgnn_prior", None) is not None:
-                anchor = anchor + robust_unit_interval(self._smoothgnn_prior.to(score.device))
-                has_anchor = True
-            if getattr(self, "_nk_prior", None) is not None:
-                anchor = anchor + robust_unit_interval(self._nk_prior.to(score.device))
-                has_anchor = True
-            if not has_anchor:
-                anchor = robust_unit_interval(raw_score.detach())
-
-            raw_term = robust_zscore(raw_score.detach())
-            if score_mode == "raw":
-                score = raw_score
-            elif score_mode == "neg_raw":
-                score = -raw_score
-            elif score_mode == "anchor":
-                score = anchor
-            elif score_mode == "anchor_plus_raw_005":
-                score = anchor + beta * raw_term
-            elif score_mode == "anchor_plus_negraw_005":
-                score = anchor - beta * raw_term
-            elif score_mode == "polarity_safe":
-                score = anchor + beta * raw_term.abs()
-
-            if not bool(getattr(self, "ensemble_score", False)):
-                score = self._apply_rule2_auto_vote_polarity(score, edge_index)
-
-            if os.environ.get("FMGAD_POLARITY_DEBUG", "0") == "1":
-                raw_cpu = raw_score.detach().cpu()
-                final_cpu = score.detach().cpu()
-                if torch.isnan(raw_cpu).any() or torch.isinf(raw_cpu).any():
-                    raw_cpu = torch.nan_to_num(raw_cpu, nan=0.0, posinf=0.0, neginf=0.0)
-                if torch.isnan(final_cpu).any() or torch.isinf(final_cpu).any():
-                    final_cpu = torch.nan_to_num(final_cpu, nan=0.0, posinf=0.0, neginf=0.0)
-
-                fmin, fmax = final_cpu.min(), final_cpu.max()
-                final_norm = (final_cpu - fmin) / (fmax - fmin + 1e-8)
-                one_minus = 1.0 - final_norm
-
-                print(
-                    "[PolarityDebug] dset={} steps={} smooth_flipped={} nk_flipped={} "
-                    "score[min,max,mean]=[{:.6f},{:.6f},{:.6f}] "
-                    "mode={} auc_raw={:.6f} auc_final={:.6f} auc_neg={:.6f} auc_one_minus={:.6f}".format(
-                        getattr(self, "dataset", "unknown"),
-                        num_steps,
-                        smooth_flipped,
-                        nk_flipped,
-                        float(final_cpu.min()),
-                        float(final_cpu.max()),
-                        float(final_cpu.mean()),
-                        score_mode,
-                        float(eval_roc_auc(y, raw_cpu)),
-                        float(eval_roc_auc(y, final_cpu)),
-                        float(eval_roc_auc(y, -final_cpu)),
-                        float(eval_roc_auc(y, one_minus)),
-                    ),
-                    flush=True,
-                )
-
-            scores_cpu = score.detach().cpu()
-            if torch.isnan(scores_cpu).any() or torch.isinf(scores_cpu).any():
-                scores_cpu = torch.nan_to_num(scores_cpu, nan=0.0, posinf=0.0, neginf=0.0)
-            pyg_auc = eval_roc_auc(y, scores_cpu)
-            pyg_ap = eval_average_precision(y, scores_cpu)
-            pyg_rec = eval_recall_at_k(y, scores_cpu, sum(y))
-            pyg_prec = eval_precision_at_k(y, scores_cpu, sum(y))
-            p, r, _ = precision_recall_curve(y.numpy(), scores_cpu.numpy())
-            pyg_auprc = auc(r, p)
-
-            if (pyg_prec + pyg_rec) > 0:
-                f1_at_k = 2 * pyg_prec * pyg_rec / (pyg_prec + pyg_rec)
-            else:
-                f1_at_k = 0.0
-
-            auc_list.append(pyg_auc)
-            ap_list.append(pyg_ap)
-            rec_list.append(pyg_rec)
-            auprc_list.append(pyg_auprc)
-            f1_list.append(f1_at_k)
-            score_list.append(scores_cpu.clone())
-
-            if self.verbose:
-                print(
-                    "steps:{},pyg_AUC: {:.4f}, pyg_AP: {:.4f}, pyg_Recall: {:.4f}, F1@k: {:.4f}, AUPRC: {:.4f}".format(
-                        num_steps, pyg_auc, pyg_ap, pyg_rec, f1_at_k, pyg_auprc
-                    )
-                )
-
-        best_idx = int(np.argmax(auc_list))
-        if getattr(self, "ensemble_score", False):
-            return (
-                float(np.max(auc_list)),
-                float(np.max(ap_list)),
-                float(np.max(rec_list)),
-                float(np.max(auprc_list)),
-                float(np.max(f1_list)),
-                score_list[best_idx],
+        # Fix step to 1 and avoid label-based step selection.
+        num_steps = 1
+        if bool(getattr(self, "use_proto", True)) and proto_net is not None and proto_context is not None:
+            reconstructed = sample_flow_matching_free(
+                proto_net,
+                free_net,
+                noise,
+                num_steps,
+                proto=proto_context,
+                proto_alpha=self.proto_alpha,
+                weight=self.weight,
             )
-        return (
-            float(np.max(auc_list)),
-            float(np.max(ap_list)),
-            float(np.max(rec_list)),
-            float(np.max(auprc_list)),
-            float(np.max(f1_list)),
-        )
+        else:
+            # Hard no-proto: free-only velocity branch for inference.
+            reconstructed = sample_flow_matching(
+                free_net,
+                noise,
+                num_steps=num_steps,
+                proto=None,
+                proto_alpha=None,
+            )
+
+        h_hat = reconstructed[:, : self.hid_dim]
+        if large_graph:
+            x_ = self.ae.attr_decoder(h_hat, edge_index)
+            score_recon = torch.sqrt(torch.sum((x - x_) ** 2, dim=1))
+        else:
+            x_, s_ = self.ae.decode(h_hat, edge_index)
+            score_recon = self.ae.loss_func(x, x_, s, s_, self.ae_alpha)
+
+        raw_score = score_recon
+        score = raw_score
+        smooth_flipped = False
+        nk_flipped = False
+
+        if getattr(self, "use_score_smoothing", False) and edge_index.numel() > 0:
+            score = _smooth_scores_by_graph(score, edge_index, self.score_smoothing_alpha, score.device)
+
+        if (
+            getattr(self, "polarity_adapter", "nk") != "auto_vote"
+            and getattr(self, "smoothgnn_polarity", False)
+            and getattr(self, "_smoothgnn_prior", None) is not None
+        ):
+            score, smooth_flipped = calibrate_polarity_robust(
+                score,
+                self._smoothgnn_prior.to(score.device),
+                k_percent=float(getattr(self, "smoothgnn_anchor_k_percent", 0.05)),
+                margin=float(getattr(self, "smoothgnn_anchor_margin", 1.05)),
+                spearman_threshold=float(getattr(self, "smoothgnn_robust_spearman_threshold", -0.1)),
+                verbose=bool(getattr(self, "verbose", False)),
+            )
+
+        if (
+            getattr(self, "polarity_adapter", "nk") != "auto_vote"
+            and getattr(self, "nk_polarity", False)
+            and getattr(self, "_nk_prior", None) is not None
+        ):
+            score, nk_flipped = calibrate_polarity_with_neighbor_knowledge(
+                score,
+                self._nk_prior.to(score.device),
+                k_percent=float(getattr(self, "smoothgnn_anchor_k_percent", 0.05)),
+                min_gain=float(getattr(self, "nk_min_flip_gain", 0.02)),
+                verbose=bool(getattr(self, "verbose", False)),
+            )
+
+        score_mode = os.environ.get("FMGAD_SCORE_MODE", getattr(self, "score_mode", "calibrated"))
+        beta = float(os.environ.get("FMGAD_SCORE_MODE_BETA", str(getattr(self, "score_mode_beta", 0.05))))
+        anchor = torch.zeros_like(score)
+        has_anchor = False
+        if getattr(self, "_smoothgnn_prior", None) is not None:
+            anchor = anchor + robust_unit_interval(self._smoothgnn_prior.to(score.device))
+            has_anchor = True
+        if getattr(self, "_nk_prior", None) is not None:
+            anchor = anchor + robust_unit_interval(self._nk_prior.to(score.device))
+            has_anchor = True
+        if not has_anchor:
+            anchor = robust_unit_interval(raw_score.detach())
+
+        raw_term = robust_zscore(raw_score.detach())
+        if score_mode == "raw":
+            score = raw_score
+        elif score_mode == "neg_raw":
+            score = -raw_score
+        elif score_mode == "anchor":
+            score = anchor
+        elif score_mode == "anchor_plus_raw_005":
+            score = anchor + beta * raw_term
+        elif score_mode == "anchor_plus_negraw_005":
+            score = anchor - beta * raw_term
+        elif score_mode == "polarity_safe":
+            score = anchor + beta * raw_term.abs()
+
+        if not bool(getattr(self, "ensemble_score", False)):
+            score = self._apply_rule2_auto_vote_polarity(score, edge_index)
+
+        if os.environ.get("FMGAD_POLARITY_DEBUG", "0") == "1":
+            raw_cpu = raw_score.detach().cpu()
+            final_cpu = score.detach().cpu()
+            if torch.isnan(raw_cpu).any() or torch.isinf(raw_cpu).any():
+                raw_cpu = torch.nan_to_num(raw_cpu, nan=0.0, posinf=0.0, neginf=0.0)
+            if torch.isnan(final_cpu).any() or torch.isinf(final_cpu).any():
+                final_cpu = torch.nan_to_num(final_cpu, nan=0.0, posinf=0.0, neginf=0.0)
+
+            fmin, fmax = final_cpu.min(), final_cpu.max()
+            final_norm = (final_cpu - fmin) / (fmax - fmin + 1e-8)
+            one_minus = 1.0 - final_norm
+
+            print(
+                "[PolarityDebug] dset={} steps={} smooth_flipped={} nk_flipped={} "
+                "score[min,max,mean]=[{:.6f},{:.6f},{:.6f}] "
+                "mode={} auc_raw={:.6f} auc_final={:.6f} auc_neg={:.6f} auc_one_minus={:.6f}".format(
+                    getattr(self, "dataset", "unknown"),
+                    num_steps,
+                    smooth_flipped,
+                    nk_flipped,
+                    float(final_cpu.min()),
+                    float(final_cpu.max()),
+                    float(final_cpu.mean()),
+                    score_mode,
+                    float(eval_roc_auc(y, raw_cpu)),
+                    float(eval_roc_auc(y, final_cpu)),
+                    float(eval_roc_auc(y, -final_cpu)),
+                    float(eval_roc_auc(y, one_minus)),
+                ),
+                flush=True,
+            )
+
+        scores_cpu = score.detach().cpu()
+        if torch.isnan(scores_cpu).any() or torch.isinf(scores_cpu).any():
+            scores_cpu = torch.nan_to_num(scores_cpu, nan=0.0, posinf=0.0, neginf=0.0)
+        pyg_auc = eval_roc_auc(y, scores_cpu)
+        pyg_ap = eval_average_precision(y, scores_cpu)
+        pyg_rec = eval_recall_at_k(y, scores_cpu, sum(y))
+        pyg_prec = eval_precision_at_k(y, scores_cpu, sum(y))
+        p, r, _ = precision_recall_curve(y.numpy(), scores_cpu.numpy())
+        pyg_auprc = auc(r, p)
+
+        if (pyg_prec + pyg_rec) > 0:
+            f1_at_k = 2 * pyg_prec * pyg_rec / (pyg_prec + pyg_rec)
+        else:
+            f1_at_k = 0.0
+
+        if self.verbose:
+            print(
+                "steps:{},pyg_AUC: {:.4f}, pyg_AP: {:.4f}, pyg_Recall: {:.4f}, F1@k: {:.4f}, AUPRC: {:.4f}".format(
+                    num_steps, pyg_auc, pyg_ap, pyg_rec, f1_at_k, pyg_auprc
+                )
+            )
+
+        if getattr(self, "ensemble_score", False):
+            return float(pyg_auc), float(pyg_ap), float(pyg_rec), float(pyg_auprc), float(f1_at_k), scores_cpu.clone()
+        return float(pyg_auc), float(pyg_ap), float(pyg_rec), float(pyg_auprc), float(f1_at_k)
